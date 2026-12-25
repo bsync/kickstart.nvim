@@ -42,13 +42,91 @@ local function gitsigns_base_merge_base(branch)
   end
 end
 
+-- First line of each gitsigns hunk in `buf`, waiting up to a second for gitsigns to attach
+-- and diff a buffer just opened. Empty when the buffer is not tracked or has no hunks.
+local function hunk_lines(buf)
+  local cache = require("gitsigns.cache").cache
+  vim.wait(1000, function()
+    return cache[buf] ~= nil and cache[buf].hunks ~= nil
+  end, 20)
+  local lines = {}
+  for _, h in ipairs(cache[buf] and cache[buf].hunks or {}) do
+    lines[#lines + 1] = math.max(h.added.start, 1)
+  end
+  return lines
+end
+
+-- Files with changes against the gutter base (gitsigns' global base, set by gsi/gsI/gsU/gsc and gdi/gdI;
+-- nil = the index, i.e. unstaged changes), plus untracked ones, sorted, relative to `root`.
+-- Deleted files are left out: there is nothing to open.
+local function changed_files(root)
+  local base = require("gitsigns.config").config.base
+  local diff = { "git", "-C", root, "diff", "--name-only", "--diff-filter=d" }
+  if base then
+    diff[#diff + 1] = base
+  end
+  local files = vim.fn.systemlist(diff)
+  vim.list_extend(files, vim.fn.systemlist({ "git", "-C", root, "ls-files", "--others", "--exclude-standard" }))
+  table.sort(files)
+  return vim.fn.uniq(files)
+end
+
+-- Step to the next ("next") or previous ("prev") hunk across files against the gutter base:
+-- within this file first, then on to the first (or last) hunk of the next (or previous)
+-- changed file in path order, wrapping at the end of the list.
+local function nav_hunk_across_files(direction)
+  return function()
+    local forward = direction == "next"
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local here = hunk_lines(vim.api.nvim_get_current_buf())
+    for i = forward and 1 or #here, forward and #here or 1, forward and 1 or -1 do
+      if (forward and here[i] > row) or (not forward and here[i] < row) then
+        return vim.api.nvim_win_set_cursor(0, { here[i], 0 })
+      end
+    end
+
+    local root = vim.fn.systemlist({ "git", "rev-parse", "--show-toplevel" })[1]
+    if vim.v.shell_error ~= 0 or not root then
+      return vim.notify("Not in a git repository", vim.log.levels.ERROR)
+    end
+    local files = changed_files(root)
+    if #files == 0 then
+      return vim.notify("No changed files against the gutter base", vim.log.levels.WARN)
+    end
+    local current = vim.fs.relpath(root, vim.api.nvim_buf_get_name(0)) or ""
+    -- Index of the first file after (or last before) this one; this file need not be in the list.
+    local start = forward and 1 or #files
+    for i, file in ipairs(files) do
+      if forward and file > current then
+        start = i
+        break
+      elseif not forward and file < current then
+        start = i
+      end
+    end
+
+    -- Try each file once, from `start` on, skipping any whose hunks gitsigns does not show.
+    for step = 0, #files - 1 do
+      local index = (start - 1 + (forward and step or -step)) % #files + 1
+      vim.cmd.edit(vim.fn.fnameescape(root .. "/" .. files[index]))
+      local lines = hunk_lines(vim.api.nvim_get_current_buf())
+      if #lines > 0 then
+        vim.api.nvim_win_set_cursor(0, { forward and lines[1] or lines[#lines], 0 })
+        return vim.notify(("file %d/%d: %s"):format(index, #files, files[index]))
+      end
+    end
+    vim.notify("No hunks in the changed files", vim.log.levels.WARN)
+  end
+end
+
 return {
   -- Global gitsigns maps; the buffer-local half is in the on_attach further down.
   {
     "lewis6991/gitsigns.nvim",
     keys = {
-      { "<leader>gn", "<cmd>Gitsigns next_hunk<cr>", desc = "Next hunk" },
-      { "<leader>gp", "<cmd>Gitsigns prev_hunk<cr>", desc = "Prev hunk" },
+      -- Across files, against whatever base the gutters show; ]h/[h stay within the file.
+      { "<leader>gn", nav_hunk_across_files("next"), desc = "Next hunk (across files)" },
+      { "<leader>gp", nav_hunk_across_files("prev"), desc = "Prev hunk (across files)" },
       {
         "<leader>gsq",
         function()
@@ -76,6 +154,22 @@ return {
         end,
         desc = "Gitsigns: diff vs previous commit",
       },
+      -- Gutters show only what is not pushed yet. Resolved to a SHA for the same reason as gsc:
+      -- after a push, a base of "@{upstream}" would slide forward and every hunk would vanish.
+      -- Not <leader>gsu: that is the buffer-local Undo Stage Hunk, which would shadow it.
+      {
+        "<leader>gsU",
+        function()
+          local base = vim.fn.system("git rev-parse --verify --short=8 @{upstream}"):gsub("%s+", "")
+          if vim.v.shell_error ~= 0 or base == "" then
+            vim.notify("No upstream branch to diff against", vim.log.levels.ERROR)
+            return
+          end
+          require("gitsigns").change_base(base, true)
+          vim.notify("gitsigns base → upstream as pushed (" .. base .. ")")
+        end,
+        desc = "Gitsigns: diff vs upstream (unpushed changes)",
+      },
       {
         "<leader>gsx",
         function()
@@ -100,6 +194,7 @@ return {
       { "<leader>gd", false },
       { "<leader>gD", false },
       { "<leader>gs", false },
+      { "<leader>gp", false }, -- GitHub PRs (open); the key is gitsigns' prev hunk across files
       { "<leader>fG", function() Snacks.picker.git_status() end, desc = "Find git-modified files" },
     },
   },
@@ -205,12 +300,29 @@ return {
           if vim.v.shell_error ~= 0 then
             ref = branch
           end
+          -- Same base for the gutters, so gf then <leader>gn steps the diff shown here. Closing
+          -- diffview keeps that base; <leader>gsx resets it.
+          gitsigns_base_merge_base(nil)()
           vim.cmd("DiffviewOpen " .. ref .. "...HEAD --imply-local")
         end,
         desc = "Diff vs main|master merge-base (incl. uncommitted)",
       },
-      { "<leader>gdI", "<cmd>DiffviewOpen origin/integration...HEAD --imply-local<cr>", desc = "Diff vs origin/integration (incl. uncommitted)" },
-      { "<leader>gdx", "<cmd>DiffviewOpen<cr>",                                  desc = "Diff working tree (uncommitted)" },
+      {
+        "<leader>gdI",
+        function()
+          gitsigns_base_merge_base("integration")()
+          vim.cmd("DiffviewOpen origin/integration...HEAD --imply-local")
+        end,
+        desc = "Diff vs origin/integration (incl. uncommitted)",
+      },
+      {
+        "<leader>gdx",
+        function()
+          require("gitsigns").change_base(nil, true)
+          vim.cmd("DiffviewOpen")
+        end,
+        desc = "Diff working tree (uncommitted)",
+      },
       { "<leader>gdD", "<cmd>DiffviewClose<cr>",                                 desc = "Close diffview" },
     },
     config = function()
