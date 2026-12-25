@@ -2,7 +2,9 @@ local has_claude = vim.env.NVIM_AI == "claude" and vim.fn.executable("claude") =
 
 -- OpenCode v2 runs a background service that the TUI client attaches to.
 -- `opencode --port` was a v1 flag; in v2 it exits non-zero and prints usage.
-local opencode_cmd = "opencode"
+-- `--continue` makes the TUI attach to the most recently updated session for the
+-- project instead of starting a fresh one, matching `ask()`'s session target.
+local opencode_cmd = "opencode --continue"
 
 -- Last resolved project directory, so a scratch buffer keeps using the
 -- project's TUI instead of spawning a second one.
@@ -140,6 +142,21 @@ return {
           end,
         },
       }
+
+      -- `ask()` sends prompts straight to the server without touching the TUI.
+      -- Show (or open) the TUI when execution starts so the prompt is visible
+      -- in the session it was sent to.
+      vim.api.nvim_create_autocmd("User", {
+        pattern = "OpencodeEvent:session.execution.started",
+        callback = function()
+          local term = require("snacks.terminal").get(opencode_cmd, { create = false })
+          if term then
+            term:show()
+          else
+            require("snacks.terminal").toggle(opencode_cmd, terminal_opts())
+          end
+        end,
+      })
     end,
     keys = keys,
   },
