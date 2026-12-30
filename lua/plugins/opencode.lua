@@ -33,8 +33,8 @@ local function terminal_opts()
     cwd = project_dir(),
     win = {
       position = "float",
-      width = math.floor(vim.o.columns * 0.8),
-      height = math.floor(vim.o.lines * 0.8),
+      width = math.floor(vim.o.columns * 0.9),
+      height = math.floor(vim.o.lines * 0.9),
       border = "rounded",
       enter = true,
     },
